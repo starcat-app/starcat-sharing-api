@@ -7,14 +7,14 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
-	"log"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
-	"github.com/starcat-app/starcat-sharing-api/internal/cache"
 	githubclient "github.com/starcat-app/starcat-sharing-api/internal/github"
 	"github.com/starcat-app/starcat-sharing-api/internal/model"
 	"github.com/starcat-app/starcat-sharing-api/internal/store"
@@ -25,10 +25,7 @@ type ShareHandler struct {
 	store     store.Store
 	templates *template.Template
 	baseURL   string
-	// repos + repoCache：打开分享页时刷新 STARS/FORKS/WATCH（方案 A）。
-	// 可为 nil；失败回退 DB 快照，不阻断创建与渲染。
 	repos     githubclient.RepositoryClient
-	repoCache *cache.RepositoryCache
 }
 
 // NewShareHandler 创建分享处理器。
@@ -37,14 +34,12 @@ func NewShareHandler(
 	t *template.Template,
 	baseURL string,
 	repos githubclient.RepositoryClient,
-	repoCache *cache.RepositoryCache,
 ) *ShareHandler {
 	return &ShareHandler{
 		store:     s,
 		templates: t,
 		baseURL:   baseURL,
 		repos:     repos,
-		repoCache: repoCache,
 	}
 }
 
@@ -63,8 +58,14 @@ func (h *ShareHandler) HandleCreateShareV1(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	// 创建时也拉一次指标，避免落库就是过期 stars / 缺失 WATCH。
-	h.refreshLiveMetrics(r.Context(), &req)
+	if err := h.verifyPublicRepository(r.Context(), &req.Repo); err != nil {
+		if errors.Is(err, githubclient.ErrRepositoryUnavailable) {
+			writeError(w, http.StatusNotFound, "REPOSITORY_UNAVAILABLE", "Repository is not publicly available.", nil)
+		} else {
+			writeError(w, http.StatusServiceUnavailable, "REPOSITORY_CHECK_FAILED", "Repository check failed. Try again later.", nil)
+		}
+		return
+	}
 
 	id := store.NewID(8)
 	now := time.Now()
@@ -95,6 +96,7 @@ func (h *ShareHandler) HandleCreateShareV1(w http.ResponseWriter, r *http.Reques
 // HandleRenderShare GET /s/{id} - 查看分享页面（HTML 渲染，不鉴权）。
 func (h *ShareHandler) HandleRenderShare(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	w.Header().Set("Cache-Control", "no-store")
 
 	data, err := h.store.Get(id)
 	if err != nil {
@@ -102,8 +104,21 @@ func (h *ShareHandler) HandleRenderShare(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// 方案 A：仅刷新本次响应的 STARS/FORKS/WATCH，不回写 DB；AI 正文保持创建快照。
-	h.refreshLiveMetrics(r.Context(), &data.Request)
+	if err := h.verifyPublicRepository(r.Context(), &data.Request.Repo); err != nil {
+		if errors.Is(err, githubclient.ErrRepositoryUnavailable) {
+			http.NotFound(w, r)
+		} else {
+			http.Error(w, "Repository check failed. Try again later.", http.StatusServiceUnavailable)
+		}
+		return
+	}
+	// Older clients only sent a name. A fresh public lookup can render public
+	// metadata, but it cannot establish the identity of a previous AI snapshot.
+	if data.Request.Repo.RepositoryID == 0 {
+		owner, name := splitRepoFullName(data.Request.Repo.FullName)
+		http.Redirect(w, r, "/r/"+url.PathEscape(owner)+"/"+url.PathEscape(name), http.StatusFound)
+		return
+	}
 
 	err = h.templates.ExecuteTemplate(w, "share.html", data)
 	if err != nil {
@@ -112,36 +127,27 @@ func (h *ShareHandler) HandleRenderShare(w http.ResponseWriter, r *http.Request)
 	}
 }
 
-// refreshLiveMetrics 用 GitHub /repos（经进程内 TTL cache）覆盖公开指标。
-// 不改 description / language / topics / AI 字段；失败保留原值。
-func (h *ShareHandler) refreshLiveMetrics(ctx context.Context, req *model.ShareRepoRequest) {
-	if req == nil || h.repos == nil {
-		return
+// verifyPublicRepository requires fresh evidence before publishing or rendering
+// AI content. The ordinary repository preview cache can outlive a visibility change.
+func (h *ShareHandler) verifyPublicRepository(ctx context.Context, repo *model.ShareRepoDTO) error {
+	owner, name := splitRepoFullName(repo.FullName)
+	if !validRepositoryPath(owner, name) || repo.RepositoryID < 0 {
+		return githubclient.ErrRepositoryUnavailable
 	}
-	owner, name := splitRepoFullName(req.Repo.FullName)
-	if owner == "" || name == "" {
-		return
-	}
-
-	preview, err := h.fetchRepositoryPreview(ctx, owner, name)
+	preview, err := h.repos.FetchRepository(ctx, owner, name)
 	if err != nil {
-		log.Printf("[share] live metrics skipped for %s: %v", req.Repo.FullName, err)
-		return
+		return err
 	}
-
-	req.Repo.StarsCount = preview.Stars
-	req.Repo.ForksCount = preview.Forks
-	req.Repo.SubscribersCount = preview.Subscribers
-}
-
-func (h *ShareHandler) fetchRepositoryPreview(ctx context.Context, owner, name string) (model.RepositoryPreview, error) {
-	if h.repoCache == nil {
-		return h.repos.FetchRepository(ctx, owner, name)
+	if preview.ID <= 0 || !validRepositoryPath(preview.Owner, preview.Name) ||
+		(repo.RepositoryID > 0 && preview.ID != repo.RepositoryID) {
+		return githubclient.ErrRepositoryUnavailable
 	}
-	key := strings.ToLower(owner + "/" + name)
-	return h.repoCache.GetOrLoad(ctx, key, func(loadContext context.Context) (model.RepositoryPreview, error) {
-		return h.repos.FetchRepository(loadContext, owner, name)
-	})
+	repo.FullName = preview.FullName
+	repo.URL = preview.HTMLURL
+	repo.StarsCount = preview.Stars
+	repo.ForksCount = preview.Forks
+	repo.SubscribersCount = preview.Subscribers
+	return nil
 }
 
 // splitRepoFullName 解析 "owner/name"；非法格式返回空串。

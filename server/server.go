@@ -128,7 +128,7 @@ func New(opt Options) (*Service, error) {
 
 	githubRepos := githubclient.NewClient(opt.GithubAPIBaseURL, opt.GithubTokens)
 	repoCache := cache.NewRepositoryCache(time.Hour, 512)
-	shareHandler := handler.NewShareHandler(sqliteStore, tmpl, opt.BaseURL, githubRepos, repoCache)
+	shareHandler := handler.NewShareHandler(sqliteStore, tmpl, opt.BaseURL, githubRepos)
 	if strings.TrimSpace(opt.DailyRadarAssetDir) == "" {
 		opt.DailyRadarAssetDir = filepath.Join(filepath.Dir(opt.StoreFile), "daily-radar")
 	}

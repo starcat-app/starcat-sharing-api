@@ -48,7 +48,7 @@ func NewClient(baseURL string, tokenValues []string) *Client {
 	}
 }
 
-// FetchRepository 精确读取公开仓库；404/401 合并为 ErrRepositoryUnavailable。
+// FetchRepository 只返回当前公开的仓库，停用响应由 HTTP 状态分支处理。
 func (c *Client) FetchRepository(ctx context.Context, owner, name string) (model.RepositoryPreview, error) {
 	repo, err := c.inner.GetRepo(ctx, owner, name)
 	if err != nil {
@@ -59,10 +59,13 @@ func (c *Client) FetchRepository(ctx context.Context, owner, name string) (model
 			return model.RepositoryPreview{}, ErrRateLimited
 		}
 		var httpErr *kitgithub.HTTPError
-		if errors.As(err, &httpErr) && httpErr.StatusCode == 401 {
+		if errors.As(err, &httpErr) && (httpErr.StatusCode == 410 || httpErr.StatusCode == 451) {
 			return model.RepositoryPreview{}, ErrRepositoryUnavailable
 		}
 		return model.RepositoryPreview{}, err
+	}
+	if repo.Private {
+		return model.RepositoryPreview{}, ErrRepositoryUnavailable
 	}
 	return makePreview(repo), nil
 }
